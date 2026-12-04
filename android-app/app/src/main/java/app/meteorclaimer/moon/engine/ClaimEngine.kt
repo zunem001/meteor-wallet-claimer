@@ -789,15 +789,17 @@ class ClaimEngine(
         // Human pause before tapping Claim HOT
         delay(Jitter.naturalRandomMs(1400L, 4100L))
         val clickJson = evalJs(wv, HotAutomationJs.buildClickClaimScript())
-        val clicked = try { JSONObject(clickJson).optBoolean("clicked", false) } catch (_: Exception) { false }
+        val clickResult = try { JSONObject(clickJson) } catch (_: Exception) { null }
+        val clicked = clickResult?.optBoolean("clicked", false) == true
+        val clickedLabel = clickResult?.optCleanString("label")
         if (!clicked) {
             val msg = "Could not click Claim HOT button"
             store.updateWallet(currentWallet.id) { it.copy(scheduledClaimAtMs = Jitter.retryAtWithJitter(10), lastOutcome = msg) }
-            store.appendLog(currentWallet.name, msg, "warn")
+            store.appendLog(currentWallet.name, "$msg — no \"Claim HOT\" or \"Continue with HOT\" button matched", "warn")
             return EngineCheckOutcome("failed", message = msg, browserUsed = true)
         }
 
-        store.appendLog(currentWallet.name, "Claim HOT tapped — handling fee modal & on-chain settlement...")
+        store.appendLog(currentWallet.name, "Claim HOT tapped${clickedLabel?.let { " (\"$it\")" } ?: ""} — handling fee modal & on-chain settlement...")
 
         // Settle NeedGas ("Continue with HOT"), queue wait, and game.hot.tg RPC advancement
         var afterRpc: VaultStatus? = null
@@ -831,7 +833,25 @@ class ClaimEngine(
         }
 
         val afterScreen = HotScreenParser.parseHotScreen(lastScreenText)
-        val verdict = HotScreenParser.judgeClaim(beforeScreen, afterScreen, beforeRpc, afterRpc)
+        var verdict = HotScreenParser.judgeClaim(beforeScreen, afterScreen, beforeRpc, afterRpc)
+
+        if (verdict.state == "failed" && afterScreen.filled) {
+            // HOT credits a claim on its own servers first and settles it on NEAR afterwards (see
+            // HotScreenParser.judgeClaim), so a screen read too early can still show the old, full storage.
+            // Wait and read once more; only a second still-full reading makes this run a failure.
+            store.appendLog(currentWallet.name, "HOT storage still full — waiting 25s and reading once more before calling the claim failed")
+            delay(HOT_FAILED_RECHECK_MS)
+            var recheckStep = stepHotDom(wv, secret = null, accountId = currentWallet.accountId, allowImport = false)
+            if (recheckStep.state == "clicked_continue_hot") {
+                store.appendLog(currentWallet.name, "Confirmed HOT gas fee popup (Continue with HOT)")
+                delay(Jitter.naturalRandomMs(2100L, 4000L))
+                recheckStep = stepHotDom(wv, secret = null, accountId = currentWallet.accountId, allowImport = false)
+            }
+            if (recheckStep.screenText.isNotBlank()) lastScreenText = recheckStep.screenText
+            afterRpc = chainStatus(currentWallet, settings) ?: afterRpc
+            verdict = HotScreenParser.judgeClaim(beforeScreen, HotScreenParser.parseHotScreen(lastScreenText), beforeRpc, afterRpc)
+        }
+
         val capMs = afterRpc?.capacityMs ?: beforeRpc?.capacityMs
 
         return when (verdict.state) {
@@ -885,7 +905,7 @@ class ClaimEngine(
                 val retryAt = Jitter.retryAtWithJitter(10)
                 val reason = verdict.reason ?: "HOT storage state unchanged"
                 store.updateWallet(currentWallet.id) { it.copy(scheduledClaimAtMs = retryAt, lastOutcome = reason) }
-                store.appendLog(currentWallet.name, "HOT claim failed: $reason", "warn")
+                store.appendLog(currentWallet.name, "HOT claim failed: $reason${clickedLabel?.let { " (tapped: $it)" } ?: ""}", "warn")
                 EngineCheckOutcome("failed", message = reason, browserUsed = true)
             }
 
@@ -1400,6 +1420,9 @@ class ClaimEngine(
 
         /** HOT settles a claim on NEAR after crediting it, which takes a while when the chain is busy. */
         private const val HOT_SETTLE_MS = 120_000L
+
+        /** One more look before a still-full screen counts as a failed claim: the credit can land after the settle wait. */
+        private const val HOT_FAILED_RECHECK_MS = 25_000L
         private const val HOT_EARLIER_CLAIM_WAIT_MS = 45_000L
     }
 }

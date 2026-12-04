@@ -188,6 +188,20 @@ object HotAutomationJs {
             return null;
         }
 
+        // Fallback for a claim button whose label carries more than the bare words, e.g. "Claim 1.25 HOT": it must
+        // start with "Claim", name HOT as its own word, and stay as short as a button label.
+        function findClaimButtonLoose(skipFirstClaim) {
+            var btns = Array.prototype.slice.call(document.querySelectorAll('button, [role="button"], a'));
+            for (var i = 0; i < btns.length; i++) {
+                var b = btns[i];
+                if (!isVisible(b) || b.disabled) continue;
+                if (skipFirstClaim && isInsideFirstClaimModal(b)) continue;
+                var txt = (b.innerText || b.textContent || '').trim();
+                if (txt.length <= 48 && /^Claim\s/i.test(txt) && /\bHOT\b/i.test(txt)) return b;
+            }
+            return null;
+        }
+
         function findTabControl(re) {
             var btn = findButton(re, false);
             if (btn) return btn;
@@ -496,6 +510,7 @@ object HotAutomationJs {
         }
 
         var claimBtn = findButton(/^\s*Claim\s+HOT\s*$/i, expectInitialized);
+        if (!claimBtn) claimBtn = findClaimButtonLoose(expectInitialized);
         if (claimBtn) {
             var hasFilled = /\bFilled\b/.test(text);
             var hasToFill = /\d+\s*[hm]\s+to\s+fill/i.test(text);
@@ -562,6 +577,23 @@ object HotAutomationJs {
                 return JSON.stringify({ clicked: true, label: txt });
             }
         }
+    }
+    // Fallback: the same claim button with a longer label, e.g. "Claim 1.25 HOT" (see the step script).
+    for (var j = 0; j < btns.length; j++) {
+        var fb = btns[j];
+        if (isInsideFirstClaimModal(fb)) continue;
+        var ftxt = (fb.innerText || fb.textContent || '').trim();
+        if (ftxt.length > 48 || !/^Claim\s/i.test(ftxt) || !/\bHOT\b/i.test(ftxt)) continue;
+        var fs = window.getComputedStyle(fb);
+        if (fb.disabled || !fs || fs.display === 'none' || fs.visibility === 'hidden') continue;
+        var frect = fb.getBoundingClientRect();
+        var fopts = { bubbles: true, cancelable: true, view: window, clientX: frect.left + frect.width / 2, clientY: frect.top + frect.height / 2 };
+        try { fb.dispatchEvent(new PointerEvent('pointerdown', fopts)); } catch (e) {}
+        try { fb.dispatchEvent(new MouseEvent('mousedown', fopts)); } catch (e) {}
+        try { fb.dispatchEvent(new PointerEvent('pointerup', fopts)); } catch (e) {}
+        try { fb.dispatchEvent(new MouseEvent('mouseup', fopts)); } catch (e) {}
+        fb.click();
+        return JSON.stringify({ clicked: true, label: ftxt });
     }
     return JSON.stringify({ clicked: false });
 })();
