@@ -24,8 +24,8 @@ android {
         applicationId = "app.meteorclaimer.moon"
         minSdk = 26
         targetSdk = 34
-        versionCode = 6
-        versionName = "2.3.0"
+        versionCode = 7
+        versionName = "2.3.1"
 
         // In-app updates: the GitHub repository ("owner/name") whose releases carry Eclipse APKs.
         // Release builds check it, then verify each APK's checksum and signing key before installing.

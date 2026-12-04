@@ -77,6 +77,114 @@ object MeteorAutomationJs {
     """.trimIndent()
 
     /**
+     * Opens Meteor's lock screen in the Vault Browser with the vault password that Eclipse made up when it imported a key.
+     * The user has never seen that password, so without this they'd be stuck on a screen they can't get past.
+     *
+     * Like the claim's step script, it taps Unlock at most every 3.5 s (10 s after a refusal) and gives up after two
+     * refusals. On top of that, it leaves alone whatever someone typed into the field, never touches Meteor's
+     * create-password form, and taps only while [allowClick] is set, so that the app can stop it after a few tries.
+     *
+     * States: blocked_origin, not_locked, user_typing, unlocking, unlock_clicked, click_limit, unlock_rejected, js_error.
+     */
+    fun buildUnlockScript(password: String, allowClick: Boolean): String {
+        val pwJson = JSONObject.quote(password)
+        val clickFlag = if (allowClick) "true" else "false"
+        return """
+(function() {
+    'use strict';
+    // Any other page must learn nothing, not even through a function of its own that this script calls: a page can
+    // redefine String or JSON, but not window, top, location or the comparison. Strict mode also keeps this function
+    // out of reach through .caller.
+    if (window !== window.top || location.origin !== 'https://wallet.meteorwallet.app') {
+        return '{"state":"blocked_origin"}';
+    }
+    try {
+        var password = $pwJson;
+        var allowClick = $clickFlag;
+        function out(state) { return JSON.stringify({ state: state }); }
+
+        function isVisible(el) {
+            if (!el) return false;
+            var s = window.getComputedStyle(el);
+            if (!s || s.display === 'none' || s.visibility === 'hidden') return false;
+            var r = el.getBoundingClientRect();
+            return (r.width > 0 && r.height > 0) || el.offsetParent !== null;
+        }
+
+        function humanClick(el) {
+            try { el.scrollIntoView({ block: 'center', inline: 'center' }); } catch (e) {}
+            var rect = el.getBoundingClientRect();
+            var opts = { bubbles: true, cancelable: true, view: window, clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2 };
+            try { el.dispatchEvent(new PointerEvent('pointerdown', opts)); } catch (e) {}
+            try { el.dispatchEvent(new MouseEvent('mousedown', opts)); } catch (e) {}
+            try { el.dispatchEvent(new PointerEvent('pointerup', opts)); } catch (e) {}
+            try { el.dispatchEvent(new MouseEvent('mouseup', opts)); } catch (e) {}
+            try { el.click(); } catch (e) {}
+        }
+
+        function setReactValue(el, value) {
+            el.focus();
+            var desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+            if (desc && desc.set) desc.set.call(el, value); else el.value = value;
+            try {
+                el.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: value }));
+            } catch (e) {
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+            el.dispatchEvent(new Event('blur', { bubbles: true }));
+        }
+
+        function findButton(re) {
+            var btns = document.querySelectorAll('button, a[role="button"], [role="button"]');
+            for (var i = 0; i < btns.length; i++) {
+                var b = btns[i];
+                if (!isVisible(b) || b.disabled) continue;
+                if (re.test((b.innerText || b.textContent || '').trim())) return b;
+            }
+            return null;
+        }
+
+        var text = (document.body && document.body.innerText) ? document.body.innerText : '';
+        // A lock screen has one password field. The create-password form has two, and Eclipse never makes a vault here.
+        if (document.querySelector('input[placeholder="Confirm Password"]') ||
+            document.querySelectorAll('input[type="password"]').length > 1) return out('not_locked');
+        var pwdInput = document.querySelector('input[placeholder="Enter Password"]') || document.querySelector('input[type="password"]');
+        // The button can't be found while Meteor is busy checking a password, so the link counts too.
+        var unlockBtn = findButton(/^\s*Unlock\s*$/i);
+        if (!pwdInput || !isVisible(pwdInput) || !(unlockBtn || /Forgot password/i.test(text))) return out('not_locked');
+
+        // Whatever someone typed stays. Eclipse waits until the field is empty again.
+        var value = pwdInput.value || '';
+        if (value !== '' && value !== password) return out('user_typing');
+
+        var sinceUnlock = Date.now() - (window.__ecUnlockAt || 0);
+        // Meteor's own words for a wrong password, as in the step script. Other problems have other words.
+        var refused = /Password was incorrect|(?:incorrect|wrong|invalid)\s+password/i.test(text);
+        if (window.__ecUnlockAt && refused && !window.__ecRefusalCounted && sinceUnlock > 800) {
+            window.__ecRefusalCounted = true;
+            window.__ecRefusals = (window.__ecRefusals || 0) + 1;
+        }
+        if (window.__ecRefusals >= 2) return out('unlock_rejected');
+
+        if (value !== password) setReactValue(pwdInput, password);
+        // The message stays up for about 8 s. Wait it out, so that one refusal is never counted as two.
+        if (unlockBtn && sinceUnlock > (refused ? 10000 : 3500)) {
+            if (!allowClick) return out('click_limit');
+            window.__ecUnlockAt = Date.now();
+            window.__ecRefusalCounted = false;
+            humanClick(unlockBtn);
+            return out('unlock_clicked');
+        }
+        return out('unlocking');
+    } catch (e) {
+        return '{"state":"js_error"}';
+    }
+})();
+        """.trimIndent()
+    }
+
+    /**
      * Generates a single atomic inspection + navigation/import step script.
      * Enforces top-frame strict origin check before touching credentials.
      * Does NOT click the final Harvest button on its own — returns state='harvest_ready' so

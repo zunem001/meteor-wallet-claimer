@@ -404,6 +404,22 @@ class CoreLogicTest {
     }
 
     @Test
+    fun vaultBrowserUnlockScriptKeepsThePasswordToMeteor() {
+        val script = MeteorAutomationJs.buildUnlockScript("pa\"ss\\word</script>", allowClick = true)
+        // The password is one JSON string, whatever it holds.
+        assertTrue(script.contains("""var password = "pa\"ss\\word<\/script>";"""))
+        assertTrue(script.contains("var allowClick = true;"))
+        assertTrue(MeteorAutomationJs.buildUnlockScript("p", allowClick = false).contains("var allowClick = false;"))
+        // The origin comes first, in strict mode, and is checked with nothing that a page can redefine.
+        val guard = script.indexOf("if (window !== window.top || location.origin !== 'https://wallet.meteorwallet.app') {")
+        assertTrue(script.indexOf("'use strict';") in 0 until guard)
+        assertTrue(guard < script.indexOf("var password"))
+        assertFalse(script.contains("String(location"))
+        // Two refusals end it, as in the claims.
+        assertTrue(script.contains("window.__ecRefusals >= 2"))
+    }
+
+    @Test
     fun defaultRpcNodesAreValidAndLeaveOutTheDiscontinuedOne() {
         assertTrue(NearMoonMath.DEFAULT_RPCS.size >= 3)
         for (url in NearMoonMath.DEFAULT_RPCS) assertEquals(url, NearMoonMath.validatePublicHttpsUrl(url))

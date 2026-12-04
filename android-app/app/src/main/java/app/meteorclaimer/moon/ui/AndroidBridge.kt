@@ -328,15 +328,17 @@ class AndroidBridge(
             }
             activity.runOnUiThread {
                 if (WebViewProfileHelper.mayHoldVault(wallet)) {
+                    // Without a screen lock, this lets everyone through without asking.
+                    val asksWhoItIs = DeviceAuthHelper.isDeviceSecure(activity)
                     DeviceAuthHelper.authenticate(
                         activity = activity,
                         title = "Unlock ${wallet.name} Vault",
                         subtitle = "Verify identity before opening isolated Vault Browser",
-                        onSuccess = { activity.openVaultBrowserOverlay(id, enableSessionOnSave) },
+                        onSuccess = { activity.openVaultBrowserOverlay(id, enableSessionOnSave, userVerified = asksWhoItIs) },
                         onError = { msg -> activity.notifyUiToast(msg, isError = true) },
                     )
                 } else {
-                    activity.openVaultBrowserOverlay(id, enableSessionOnSave)
+                    activity.openVaultBrowserOverlay(id, enableSessionOnSave, userVerified = false)
                 }
             }
             JSONObject().put("ok", true).toString()
@@ -699,9 +701,9 @@ class AndroidBridge(
 
     /**
      * 24/7 was paused, but the key is still sealed in the wallet's vault. Only Eclipse knows that vault's password, so there
-     * is nothing to sign in to: the check either opens the vault or says what is wrong.
+     * is nothing to sign in to: the check either opens the vault or says what is wrong. Not reachable from the page.
      */
-    private fun resumeSealedWallet(wallet: WalletAccount) {
+    fun resumeSealedWallet(wallet: WalletAccount) {
         val store = ServiceLocator.store
         store.updateWallet(wallet.id) { it.copy(autoClaimEnabled = true, lastOutcome = "Checking the sealed vault…") }
         turnOnWatcher()
