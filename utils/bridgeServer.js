@@ -131,13 +131,21 @@ export function startBridgeServer({
     removeAccount = null,
     maxWalletsPerUser = 3,
     requireOwnerId = false,
-    requireSignature = false,
+    requireSignature = process.env.BRIDGE_REQUIRE_SIGNATURE !== 'false',
     rateLimitPerMin = 60,
     mutateLimitPerMin = 15,
     onLog = console.log,
 }) {
     if (!secret || String(secret).trim().length < 16) {
         throw new Error('BRIDGE_SECRET (minimum 16 characters) is required when starting bridge server');
+    }
+
+    if (!requireSignature) {
+        console.warn(
+            '⚠️  WARNING: Bridge request signing is DISABLED (BRIDGE_REQUIRE_SIGNATURE=false). ' +
+            'Requests are authenticated by the Bearer token only — keep the bridge bound to localhost ' +
+            'and reach it only through an SSH tunnel.'
+        );
     }
 
     const ipLimiter = createSlidingWindowLimiter(rateLimitPerMin, 60_000);

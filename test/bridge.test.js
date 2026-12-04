@@ -206,3 +206,56 @@ test('bridgeServer locks out repeated failed auth attempts with HTTP 429', async
         await bridge.close();
     }
 });
+
+test('bridgeServer requires HMAC signing by default; BRIDGE_REQUIRE_SIGNATURE=false is an explicit opt-out', async () => {
+    const secret = 'default-signing-secret-123456';
+    const baseOpts = {
+        port: 0,
+        host: '127.0.0.1',
+        secret,
+        getAccounts: () => [],
+        isProcessing: () => false,
+        triggerAccount: async () => {},
+        onLog: () => {},
+    };
+    const prevEnv = process.env.BRIDGE_REQUIRE_SIGNATURE;
+
+    // No requireSignature option passed: the server must fall back to the
+    // BRIDGE_REQUIRE_SIGNATURE env semantics (required unless set to 'false').
+    delete process.env.BRIDGE_REQUIRE_SIGNATURE;
+    let bridge = await startBridgeServer({ ...baseOpts });
+    try {
+        const base = `http://127.0.0.1:${bridge.port}`;
+
+        // (a) Unsigned bearer request is rejected by default
+        const unsigned = await fetch(`${base}/api/health`, {
+            headers: { Authorization: `Bearer ${secret}` },
+        });
+        assert.equal(unsigned.status, 401);
+
+        // (b) Correctly signed request is accepted by default
+        const signed = await fetch(`${base}/api/health`, {
+            headers: signedHeaders(secret, 'GET', '/api/health'),
+        });
+        assert.equal(signed.status, 200);
+        assert.equal((await signed.json()).signatureEnforced, true);
+    } finally {
+        await bridge.close();
+    }
+
+    // (c) Explicit opt-out: unsigned bearer request is accepted again
+    process.env.BRIDGE_REQUIRE_SIGNATURE = 'false';
+    bridge = await startBridgeServer({ ...baseOpts });
+    try {
+        const base = `http://127.0.0.1:${bridge.port}`;
+        const unsigned = await fetch(`${base}/api/health`, {
+            headers: { Authorization: `Bearer ${secret}` },
+        });
+        assert.equal(unsigned.status, 200);
+        assert.equal((await unsigned.json()).signatureEnforced, false);
+    } finally {
+        await bridge.close();
+        if (prevEnv === undefined) delete process.env.BRIDGE_REQUIRE_SIGNATURE;
+        else process.env.BRIDGE_REQUIRE_SIGNATURE = prevEnv;
+    }
+});

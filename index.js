@@ -780,7 +780,7 @@ if (process.env.BRIDGE_PORT && process.env.BRIDGE_SECRET) {
         getClaimTime: (acc) => getClaimTime(scheduleKeyOf(acc)),
         maxWalletsPerUser: MAX_WALLETS_PER_USER,
         requireOwnerId: process.env.BRIDGE_REQUIRE_OWNER_ID !== 'false',
-        requireSignature: process.env.BRIDGE_REQUIRE_SIGNATURE === 'true',
+        requireSignature: process.env.BRIDGE_REQUIRE_SIGNATURE !== 'false',
         triggerAccount: async (acc) => {
             const key = scheduleKeyOf(acc);
             if (processingAccounts.has(key)) return;
