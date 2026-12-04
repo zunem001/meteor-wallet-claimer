@@ -103,6 +103,29 @@ class MainActivity : ComponentActivity(), UpdateHost {
     /** What the Vault Browser's main button says now: Save 24/7 & Close, or Cancel. */
     private var doneButtonSaves: Boolean = false
     private var passwordDialog: AlertDialog? = null
+
+    /**
+     * Eclipse opening a key's Meteor vault in the Vault Browser with the password that it made up for that vault, which the
+     * user has never seen. A new one each time the Vault Browser opens.
+     */
+    private class VaultAutoUnlock(
+        /** The user proved who they are before the Vault Browser opened. A phone without a screen lock can't ask that. */
+        val userVerified: Boolean,
+    ) {
+        /** Kept only while the Vault Browser is open, and never logged. */
+        var password: String? = null
+        var deriving = false
+        var clicks = 0
+        var misses = 0
+
+        /** What the unlock script said last, which tells whether Eclipse or the user opened the vault. */
+        var lastState: String? = null
+
+        /** Why Eclipse stopped trying, in the words of the Vault Browser's subtitle. */
+        var stoppedBecause: String? = null
+    }
+
+    private var autoUnlock = VaultAutoUnlock(userVerified = false)
     private var staleProfilesDeleted = false
     private var lastTopDp: Float = 0f
     private var lastBottomDp: Float = 0f
@@ -446,6 +469,14 @@ class MainActivity : ComponentActivity(), UpdateHost {
     private fun setupVaultBrowserControls() {
         vbReloadBtn.setOnClickListener {
             performHaptic("light")
+            // A fresh page gets a fresh try, unless Meteor has refused Eclipse's password already.
+            autoUnlock.run {
+                if (lastState != "unlock_rejected") {
+                    clicks = 0
+                    misses = 0
+                    stoppedBecause = null
+                }
+            }
             vaultWebView?.reload()
         }
 
@@ -755,24 +786,134 @@ class MainActivity : ComponentActivity(), UpdateHost {
                     vbDoneBtn.setTextColor(0xFF07090D.toInt())
                 }
                 else -> {
-                    vbSubtitle.text = when {
-                        res.loggedIn -> "⚠ Signed into ${res.accountId ?: "other"} (need $expected)"
-                        // This vault's password is one that Eclipse made up, so the user can't unlock it and needn't.
-                        res.locked && wallet.authMode == WalletAccount.AUTH_KEY -> "Locked · only Eclipse can open it"
-                        res.locked -> "Locked · enter your Meteor password"
-                        else -> "Sign in to $expected to enable 24/7"
+                    // Eclipse made up the password of a key's vault, so the user can't unlock it, and needn't: Eclipse does.
+                    val eclipseUnlocks = res.locked && wallet.protocol == WalletAccount.PROTOCOL_MOON &&
+                        wallet.authMode == WalletAccount.AUTH_KEY
+                    if (eclipseUnlocks) {
+                        showAutoUnlockStatus()
+                    } else {
+                        vbSubtitle.text = when {
+                            res.loggedIn -> "⚠ Signed into ${res.accountId ?: "other"} (need $expected)"
+                            res.locked -> "Locked · enter your Meteor password"
+                            else -> "Sign in to $expected to enable 24/7"
+                        }
+                        vbSubtitle.setTextColor((if (res.loggedIn || res.locked) 0xFFFBBF24 else 0xFF8FA2BE).toInt())
                     }
-                    vbSubtitle.setTextColor((if (res.loggedIn || res.locked) 0xFFFBBF24 else 0xFF8FA2BE).toInt())
                     vbHarvestBtn.visibility = View.GONE
                     vbDoneBtn.text = "Cancel"
                     vbDoneBtn.setBackgroundResource(R.drawable.bg_pill_glass)
                     vbDoneBtn.setTextColor(0xFFF6F8FC.toInt())
+                    if (eclipseUnlocks) tryAutoUnlock(wv, wallet)
                 }
             }
         }
     }
 
-    fun openVaultBrowserOverlay(walletId: String, enableOnSave: Boolean) {
+    /** What the Vault Browser says while Eclipse opens a key's vault, or why it stopped. */
+    private fun showAutoUnlockStatus() {
+        val state = autoUnlock
+        val typedByUser = state.lastState == "user_typing"
+        vbSubtitle.text = state.stoppedBecause
+            ?: if (typedByUser) "Locked · clear the field and Eclipse opens it" else "Opening Meteor for you…"
+        vbSubtitle.setTextColor((if (state.stoppedBecause != null || typedByUser) 0xFFFBBF24 else 0xFF8FA2BE).toInt())
+    }
+
+    private fun stopAutoUnlock(state: VaultAutoUnlock, why: String) {
+        state.stoppedBecause = why
+        if (autoUnlock === state) showAutoUnlockStatus()
+    }
+
+    /**
+     * Opens the lock screen of a key's vault with the password that Eclipse made up for it, as the claims do. The Vault Browser
+     * shows the whole wallet, so this only happens after the user proved who they are, and only Meteor's own page gets it.
+     */
+    private fun tryAutoUnlock(wv: WebView, wallet: WalletAccount) {
+        val state = autoUnlock
+        // Behind Eclipse's own lock, nobody may see the wallet. After a stop, ↻ tries again.
+        if (state.stoppedBecause != null || isVaultLocked) return
+        if (!state.userVerified) {
+            stopAutoUnlock(state, "Locked · set a screen lock, then reopen")
+            return
+        }
+        // The page may have gone elsewhere meanwhile. The script checks that again, in the page itself.
+        val page = wv.url?.let(Uri::parse)
+        if (page?.scheme != "https" || page.host != "wallet.meteorwallet.app") return
+        val password = state.password
+        if (password == null) {
+            if (!state.deriving) derivePasswordFor(state, wallet)
+            return
+        }
+        val script = MeteorAutomationJs.buildUnlockScript(password, allowClick = state.clicks < MAX_AUTO_UNLOCK_CLICKS)
+        wv.evaluateJavascript(script) { raw ->
+            if (autoUnlock !== state || vaultWebView !== wv) return@evaluateJavascript
+            val result = runCatching { JSONObject(JSONObject("{\"v\":$raw}").getString("v")).getString("state") }.getOrNull()
+            when (result) {
+                "unlocking", "user_typing", "unlock_clicked" -> {
+                    state.lastState = result
+                    state.misses = 0
+                    if (result == "unlock_clicked") state.clicks++
+                    showAutoUnlockStatus()
+                }
+                "unlock_rejected" -> {
+                    state.lastState = result
+                    state.password = null
+                    stopAutoUnlock(state, "Locked · Meteor refused Eclipse's password")
+                    ServiceLocator.store.appendLog(wallet.name, "Meteor refused Eclipse's vault password in the Vault Browser", "warn")
+                    notifyUiToast("Meteor rejected Eclipse's vault password — enable 24/7 again with your key", isError = true)
+                }
+                "click_limit" -> {
+                    state.lastState = result
+                    stopAutoUnlock(state, "Locked · Meteor didn't open · tap ↻ to retry")
+                    ServiceLocator.store.appendLog(wallet.name, "Meteor stayed locked in the Vault Browser after $MAX_AUTO_UNLOCK_CLICKS tries", "warn")
+                }
+                // Meteor was busy, or its page changed meanwhile. Eclipse stops only if that goes on.
+                else -> if (++state.misses >= MAX_AUTO_UNLOCK_MISSES) {
+                    stopAutoUnlock(state, "Locked · Meteor didn't open · tap ↻ to retry")
+                }
+            }
+        }
+    }
+
+    private fun derivePasswordFor(state: VaultAutoUnlock, wallet: WalletAccount) {
+        state.deriving = true
+        val context = applicationContext
+        ioScope.launch {
+            // As wherever Eclipse uses a vault secret: not with a debugger attached, nor in an APK that someone re-signed.
+            val password = if (SecurityAudit.isSafeForVaultCrypto(context)) {
+                runCatching { ServiceLocator.crypto.deriveWalletPassword(wallet.id) }.getOrNull()
+            } else {
+                null
+            }
+            runOnUiThread {
+                state.deriving = false
+                if (autoUnlock !== state) return@runOnUiThread
+                if (password == null) {
+                    stopAutoUnlock(state, "Locked · Eclipse couldn't read its password")
+                } else {
+                    state.password = password
+                    pollVaultSessionOnce()
+                }
+            }
+        }
+    }
+
+    /**
+     * Whether the vault open in the Vault Browser has the password that Eclipse made up, which the user doesn't know and
+     * mustn't be asked for. A key gets a fresh profile, so a vault there is Eclipse's, unless Meteor refused Eclipse's
+     * password or someone opened it with another one.
+     */
+    private fun isEclipsesVault(wallet: WalletAccount): Boolean {
+        if (wallet.protocol != WalletAccount.PROTOCOL_MOON || wallet.authMode != WalletAccount.AUTH_KEY) return false
+        return when (autoUnlock.lastState) {
+            "unlocking", "unlock_clicked" -> true
+            // Open all along. A sealed key's vault is Eclipse's, but until the import is done, the user may have made one here.
+            null -> wallet.keyShredded
+            else -> false
+        }
+    }
+
+    /** [userVerified]: the user has just proved who they are with the phone's screen lock. */
+    fun openVaultBrowserOverlay(walletId: String, enableOnSave: Boolean, userVerified: Boolean) {
         closeVaultBrowserOverlay()
         val wallet = ServiceLocator.store.getWallets().firstOrNull { it.id == walletId } ?: return
         val mayHoldVault = WebViewProfileHelper.mayHoldVault(wallet)
@@ -783,11 +924,17 @@ class MainActivity : ComponentActivity(), UpdateHost {
         }
         activeBrowserWalletId = wallet.id
         activeBrowserProfileGen = wallet.profileGen
+        autoUnlock = VaultAutoUnlock(userVerified)
         ServiceLocator.engine.walletInBrowser = wallet.id
         enableSessionOnClose = enableOnSave
         doneButtonSaves = false
         vbTitle.text = "${wallet.name} · ${wallet.tokenSymbol}"
-        vbSubtitle.text = "Sign in to ${wallet.accountId} to enable 24/7"
+        // A key's vault is Eclipse's to open, so its user has nothing to sign in to.
+        vbSubtitle.text = if (wallet.protocol == WalletAccount.PROTOCOL_MOON && wallet.authMode == WalletAccount.AUTH_KEY) {
+            "Loading Meteor…"
+        } else {
+            "Sign in to ${wallet.accountId} to enable 24/7"
+        }
         vbSubtitle.setTextColor(0xFF8FA2BE.toInt())
         vbHarvestBtn.text = if (wallet.protocol == WalletAccount.PROTOCOL_HOT) "Claim HOT" else "Harvest"
         vbHarvestBtn.visibility = View.GONE
@@ -847,6 +994,13 @@ class MainActivity : ComponentActivity(), UpdateHost {
                     val canUnlock = w.authMode == WalletAccount.AUTH_SESSION && (w.encryptedPassword != null || res.noPassword)
                     val askAgain = tappedSave && ClaimEngine.SAVE_PASSWORD_AGAIN in w.lastOutcome.orEmpty()
                     when {
+                        // Eclipse opens this vault with the password it made up, so there's nothing to ask the user. And the
+                        // wallet stays as it is: as a sign-in of the user's own, nobody could open this vault any more.
+                        isEclipsesVault(w) -> if (tappedSave && !w.autoClaimEnabled) {
+                            closeVaultBrowserOverlay()
+                            bridge.resumeSealedWallet(w)
+                            return@evaluateJavascript
+                        }
                         w.autoClaimEnabled && canUnlock && !askAgain -> {}
                         tappedSave && res.noPassword -> {
                             turnOn247(w, encryptedPassword = null, outcome = "Checking your Meteor sign-in…")
@@ -1020,6 +1174,7 @@ class MainActivity : ComponentActivity(), UpdateHost {
     private fun closeVaultBrowserOverlay() {
         sessionPollHandler.removeCallbacks(sessionPollRunnable)
         dismissPasswordDialog()
+        autoUnlock = VaultAutoUnlock(userVerified = false)
         activeBrowserWalletId = null
         ServiceLocator.engine.walletInBrowser = null
         enableSessionOnClose = false
@@ -1249,5 +1404,11 @@ class MainActivity : ComponentActivity(), UpdateHost {
     companion object {
         private const val SESSION_POLL_MS = 1200L
         private const val LOCK_GRACE_MS = 15_000L
+
+        /** Taps on Meteor's Unlock button before Eclipse stops opening a key's vault in the Vault Browser. */
+        private const val MAX_AUTO_UNLOCK_CLICKS = 4
+
+        /** Answers in a row that weren't Meteor's lock screen, although the page looked locked. */
+        private const val MAX_AUTO_UNLOCK_MISSES = 5
     }
 }
