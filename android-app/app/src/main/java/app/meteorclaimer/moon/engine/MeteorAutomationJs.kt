@@ -163,6 +163,32 @@ object MeteorAutomationJs {
             return null;
         }
 
+        function cardLooksSelected(el) {
+            if (!el) return false;
+            try {
+                if (el.getAttribute('aria-checked') === 'true' || el.getAttribute('aria-selected') === 'true') return true;
+                var ds = el.getAttribute('data-state');
+                if (ds && /^(checked|selected|on)$/i.test(ds)) return true;
+                var cls = String(el.className || '');
+                if (cls && !/(unselected|deselected|not-selected|not-checked)/i.test(cls) && /\b(checked|selected)\b/i.test(cls)) return true;
+                if (el.querySelector && el.querySelector('input[type="checkbox"]:checked, [data-checked], [data-state="checked"], [aria-checked="true"]')) return true;
+            } catch (e) {}
+            return false;
+        }
+
+        function visibleLabels() {
+            var labels = [];
+            var els = document.querySelectorAll('button, [role="button"], a');
+            for (var i = 0; i < els.length; i++) {
+                if (!isVisible(els[i])) continue;
+                var t = (els[i].innerText || els[i].textContent || '').replace(/\s+/g, ' ').trim();
+                if (t && labels.indexOf(t) === -1) labels.push(t);
+            }
+            var joined = labels.join(', ');
+            if (joined.length > 300) joined = joined.substring(0, 300);
+            return joined;
+        }
+
         function detectNearId() {
             try {
                 var nearRe = /^(?:[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.(?:near|tg)|[0-9a-f]{64})$/i;
@@ -298,7 +324,19 @@ object MeteorAutomationJs {
 
         // 6. Pick found account card & finish import after Find my account
         var accountBtns = [];
-        var finishBtn = findButton(/^\s*(?:Import Selected Accounts|Import Accounts?|Back to Home|Go to Wallet|Continue|Done)\s*$/i, false);
+        var finishLabelRe = /^\s*(?:Import Selected Accounts|Import Accounts?|Import Wallet|Import|Back to Home|Go to Wallet|Continue|Confirm|Finish|Done)\s*$/i;
+        var finishBtn = findButton(finishLabelRe, false);
+        var finishBtnDisabled = false;
+        if (!finishBtn) {
+            var fbEls = document.querySelectorAll('button, [role="button"]');
+            for (var fd = 0; fd < fbEls.length; fd++) {
+                var ft = (fbEls[fd].innerText || fbEls[fd].textContent || '').trim();
+                if (finishLabelRe.test(ft) && (fbEls[fd].disabled || fbEls[fd].getAttribute('aria-disabled') === 'true')) {
+                    finishBtnDisabled = true;
+                    break;
+                }
+            }
+        }
         var accCheckBtns = document.querySelectorAll('button, [role="button"]');
         var accIdMatchRe = /(?:[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.(?:near|tg)|[0-9a-f]{64})/i;
         for (var m = 0; m < accCheckBtns.length; m++) {
@@ -308,9 +346,29 @@ object MeteorAutomationJs {
             if (/^\s*(?:Import Selected Accounts|Import Accounts?|Back to Home|Go to Wallet|Continue|Done|Cancel)\s*$/i.test(bt)) continue;
             if (accIdMatchRe.test(bt)) accountBtns.push(ab);
         }
+        // Meteor may render the account card as a plain div/li/a instead of a button:
+        // take the innermost such element whose text carries the account id as a fallback
+        // card. Button candidates above keep priority.
+        var wideCards = [];
+        var wideEls = document.querySelectorAll('div, li, a');
+        for (var w = 0; w < wideEls.length; w++) {
+            var we = wideEls[w];
+            if (!isVisible(we) || we.disabled) continue;
+            var wt = (we.innerText || we.textContent || '').trim();
+            if (accIdMatchRe.test(wt)) wideCards.push(we);
+        }
+        for (var w2 = 0; w2 < wideCards.length; w2++) {
+            var wc = wideCards[w2];
+            var hasInnerCard = false;
+            for (var w3 = 0; w3 < wideCards.length; w3++) {
+                if (w3 !== w2 && wc.contains(wideCards[w3])) { hasInnerCard = true; break; }
+            }
+            if (!hasInnerCard && accountBtns.indexOf(wc) === -1) accountBtns.push(wc);
+        }
         var onPickScreen = /Import Your Account|Pick the wallet|Select account|Choose account|accounts?\s+found/i.test(text) ||
             (url.indexOf('/add_wallet/import_wallet') !== -1 && window.__mcFindAt && accountBtns.length > 0);
         if (onPickScreen) {
+            if (!window.__mcPickSince) window.__mcPickSince = Date.now();
             var accBtn = null;
             for (var ma = 0; ma < accountBtns.length; ma++) {
                 var abt = (accountBtns[ma].innerText || accountBtns[ma].textContent || '').trim();
@@ -323,19 +381,29 @@ object MeteorAutomationJs {
             if (targetId && accountBtns.length > 0 && !accBtn) {
                 return out('import_wrong_account', 'Key belongs to another NEAR account, not ' + targetId);
             }
-            if (accBtn && (!window.__mcPickedAcc || Date.now() - (window.__mcPickedAccAt || 0) > 8000)) {
-                window.__mcPickedAcc = true;
-                window.__mcPickedAccAt = Date.now();
-                humanClick(accBtn);
-                return out('account_picked', 'Selected imported account');
+            // Never re-click a card that already looks selected, and never re-click after a
+            // pick while the finish button sits disabled: either can toggle the selection off.
+            var accSelected = accBtn ? cardLooksSelected(accBtn) : false;
+            if (accBtn && !accSelected && (!window.__mcPickedAcc || Date.now() - (window.__mcPickedAccAt || 0) > 8000)) {
+                if (!(window.__mcPickedAcc && finishBtnDisabled)) {
+                    window.__mcPickedAcc = true;
+                    window.__mcPickedAccAt = Date.now();
+                    humanClick(accBtn);
+                    return out('account_picked', 'Selected imported account');
+                }
             }
             if (finishBtn && Date.now() - (window.__mcFinishAt || 0) > 3500) {
                 window.__mcFinishAt = Date.now();
                 humanClick(finishBtn);
                 return out('import_finishing', 'Finishing import');
             }
-            return out('pick_account_wait', 'Confirming account import...');
+            var waitDetail = 'Confirming account import...';
+            if (Date.now() - (window.__mcPickSince || 0) > 15000) {
+                waitDetail += ' | seen: [' + visibleLabels() + ']';
+            }
+            return out('pick_account_wait', waitDetail);
         }
+        window.__mcPickSince = 0;
 
         // 7. Fill secret key / seed phrase screen & Find my account
         var findAccBtn = null;
